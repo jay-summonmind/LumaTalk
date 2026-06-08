@@ -376,7 +376,13 @@ class AvatarService:
             "--result-dir",
             str(runtime_dir),
             "--batch-size",
-            "4",
+            str(settings.MUSETALK_BATCH_SIZE),
+            "--fps",
+            str(settings.MUSETALK_FPS),
+            "--audio-padding-left",
+            str(settings.MUSETALK_AUDIO_PADDING_LEFT),
+            "--audio-padding-right",
+            str(settings.MUSETALK_AUDIO_PADDING_RIGHT),
         ]
         AvatarService._close_worker_stderr()
         stderr_path = runtime_dir / "worker.stderr.log"

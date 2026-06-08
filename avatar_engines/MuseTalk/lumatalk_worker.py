@@ -39,8 +39,8 @@ def build_args(parsed):
         result_dir=parsed.result_dir,
         extra_margin=10,
         fps=parsed.fps,
-        audio_padding_length_left=2,
-        audio_padding_length_right=2,
+        audio_padding_length_left=parsed.audio_padding_left,
+        audio_padding_length_right=parsed.audio_padding_right,
         batch_size=parsed.batch_size,
         output_vid_name=None,
         use_saved_coord=True,
@@ -167,6 +167,7 @@ def stream_avatar_frames(avatar, audio_path, fps, jpeg_quality):
                         "type": "frame",
                         "success": True,
                         "index": avatar.idx,
+                        "timestamp_ms": int(round((avatar.idx * 1000) / fps)),
                         "image": base64.b64encode(encoded.tobytes()).decode("ascii"),
                     }
                 )
@@ -226,6 +227,8 @@ def main():
     parser.add_argument("--avatar-id", default="lumatalk")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--fps", type=int, default=25)
+    parser.add_argument("--audio-padding-left", type=int, default=2)
+    parser.add_argument("--audio-padding-right", type=int, default=2)
     parser.add_argument("--gpu-id", type=int, default=0)
     parsed = parser.parse_args()
 

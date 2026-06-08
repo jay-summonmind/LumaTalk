@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import NextImage from "next/image";
 
 type ChatMessage = {
   id: string;
@@ -11,13 +12,40 @@ type ChatMessage = {
 
 type ConnectionState = "connecting" | "connected" | "disconnected" | "error";
 
+type StreamFrame = {
+  image: string;
+  imageElement?: HTMLImageElement;
+  timestampMs: number;
+  index: number;
+};
+
+type LipSyncStreamBuffer = {
+  key: string;
+  sessionId: string;
+  index: number;
+  audioBlob?: Blob;
+  frames: StreamFrame[];
+  done: boolean;
+  fps: number;
+  frameCount: number;
+  prebufferMs: number;
+  emotion?: string;
+  startReceivedAt: number;
+  error?: string;
+};
+
+type MetricDetails = Record<string, number | string | boolean>;
+
 type ServerEvent = {
   type: string;
   session_id?: string;
   index?: number;
   frame_index?: number;
+  timestamp_ms?: number;
   fps?: number;
   frame_count?: number;
+  prebuffer_ms?: number;
+  delay_ms?: number;
   text?: string;
   message?: string;
   audio?: string;
@@ -26,6 +54,10 @@ type ServerEvent = {
   video_url?: string;
   openai_key_configured?: boolean;
   status?: string;
+  emotion?: string;
+  confidence?: number;
+  name?: string;
+  value?: number;
   image_url?: string;
   avatar?: {
     status: string;
@@ -41,6 +73,7 @@ type ServerEvent = {
 };
 
 const fallbackWsUrl = "ws://49.50.116.67:8000/ws";
+const minLipSyncStartupBufferMs = 1800;
 
 function createMessage(role: ChatMessage["role"], text: string): ChatMessage {
   return {
@@ -95,9 +128,44 @@ function base64ToBuffer(value: string) {
   return bytes.buffer.slice(0);
 }
 
+function mergeAssistantSentence(current: string, sentence: string) {
+  const trimmedSentence = sentence.trim();
+  if (!trimmedSentence) {
+    return current;
+  }
+
+  const normalizedCurrent = current.trim();
+  if (!normalizedCurrent) {
+    return trimmedSentence;
+  }
+
+  if (normalizedCurrent.includes(trimmedSentence)) {
+    return normalizedCurrent;
+  }
+
+  if (trimmedSentence.startsWith(normalizedCurrent)) {
+    return trimmedSentence;
+  }
+
+  return `${normalizedCurrent}\n\n${trimmedSentence}`;
+}
+
+function createFrameImage(source: string) {
+  const image = new Image();
+  image.decoding = "async";
+  image.src = source;
+  return image;
+}
+
+function bufferDurationMs(frames: StreamFrame[], fps: number) {
+  const lastTimestamp = frames.at(-1)?.timestampMs ?? 0;
+  return lastTimestamp + Math.round(1000 / Math.max(1, fps));
+}
+
 export default function HomePage() {
   const [wsUrl, setWsUrl] = useState("");
   const socketRef = useRef<WebSocket | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<BlobPart[]>([]);
   const ttsChunksRef = useRef<Record<string, BlobPart[]>>({});
@@ -105,11 +173,28 @@ export default function HomePage() {
   const audioQueueRef = useRef<Blob[]>([]);
   const playNextAudioRef = useRef<() => void>(() => {});
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const frameQueueRef = useRef<string[]>([]);
-  const frameTimerRef = useRef<number | null>(null);
+  const frameQueueRef = useRef<StreamFrame[]>([]);
+  const frameAnimationRef = useRef<number | null>(null);
   const frameStreamDoneRef = useRef(false);
   const streamFpsRef = useRef(25);
+  const streamPrebufferMsRef = useRef(400);
+  const streamStartedAtRef = useRef<number | null>(null);
+  const streamStartReceivedAtRef = useRef<number | null>(null);
+  const firstFrameDrawnRef = useRef(false);
+  const lastFrameIndexRef = useRef(-1);
+  const renderedFrameCountRef = useRef(0);
+  const droppedFrameCountRef = useRef(0);
+  const streamFallbackTimerRef = useRef<number | null>(null);
+  const lastMetricSentAtRef = useRef<Record<string, number>>({});
+  const activeStreamSessionRef = useRef<string>("");
+  const activeStreamIndexRef = useRef<number>(0);
+  const activeStreamKeyRef = useRef("");
+  const lipSyncBuffersRef = useRef<Record<string, LipSyncStreamBuffer>>({});
+  const lipSyncPlaybackQueueRef = useRef<string[]>([]);
   const pendingStreamAudioRef = useRef<Blob | null>(null);
+  const fallbackAudioRef = useRef<Blob | null>(null);
+  const audioFallbackActiveRef = useRef(false);
+  const audioFallbackKeyRef = useRef("");
   const videoQueueRef = useRef<string[]>([]);
   const playNextVideoRef = useRef<() => void>(() => {});
   const isAudioPlayingRef = useRef(false);
@@ -133,6 +218,7 @@ export default function HomePage() {
   const [isFrameStreaming, setIsFrameStreaming] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isAvatarLoading, setIsAvatarLoading] = useState(false);
+  const [currentEmotion, setCurrentEmotion] = useState("neutral");
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -141,6 +227,10 @@ export default function HomePage() {
 
     return () => window.clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages]);
 
   const playNextAudio = useCallback(() => {
     if (isAudioPlayingRef.current) {
@@ -226,24 +316,42 @@ export default function HomePage() {
   }, []);
 
   const stopFramePlayback = useCallback(() => {
-    if (frameTimerRef.current) {
-      window.clearTimeout(frameTimerRef.current);
-      frameTimerRef.current = null;
+    if (frameAnimationRef.current) {
+      window.cancelAnimationFrame(frameAnimationRef.current);
+      frameAnimationRef.current = null;
     }
     frameQueueRef.current = [];
     frameStreamDoneRef.current = false;
     pendingStreamAudioRef.current = null;
+    fallbackAudioRef.current = null;
+    audioFallbackActiveRef.current = false;
+    audioFallbackKeyRef.current = "";
+    if (streamFallbackTimerRef.current) {
+      window.clearTimeout(streamFallbackTimerRef.current);
+      streamFallbackTimerRef.current = null;
+    }
+    streamStartedAtRef.current = null;
+    streamStartReceivedAtRef.current = null;
+    firstFrameDrawnRef.current = false;
+    lastFrameIndexRef.current = -1;
+    renderedFrameCountRef.current = 0;
+    droppedFrameCountRef.current = 0;
+    lastMetricSentAtRef.current = {};
+    activeStreamSessionRef.current = "";
+    activeStreamIndexRef.current = 0;
+    activeStreamKeyRef.current = "";
+    lipSyncBuffersRef.current = {};
+    lipSyncPlaybackQueueRef.current = [];
     setIsFrameStreaming(false);
   }, []);
 
-  const drawFrame = useCallback((source: string) => {
+  const drawFrame = useCallback((frame: StreamFrame) => {
     const canvas = canvasRef.current;
     if (!canvas) {
       return;
     }
 
-    const image = new Image();
-    image.onload = () => {
+    const paint = (image: HTMLImageElement) => {
       if (canvas.width !== image.naturalWidth || canvas.height !== image.naturalHeight) {
         canvas.width = image.naturalWidth;
         canvas.height = image.naturalHeight;
@@ -252,49 +360,327 @@ export default function HomePage() {
       const context = canvas.getContext("2d");
       context?.drawImage(image, 0, 0, canvas.width, canvas.height);
     };
-    image.src = source;
-  }, []);
 
-  const startFramePlayback = useCallback(() => {
-    if (frameTimerRef.current) {
+    const image = frame.imageElement;
+    if (image?.complete && image.naturalWidth > 0) {
+      paint(image);
       return;
     }
 
-    const tick = () => {
-      const nextFrame = frameQueueRef.current.shift();
-      if (!nextFrame) {
-        if (frameStreamDoneRef.current) {
-          frameTimerRef.current = null;
-          setIsFrameStreaming(false);
-          return;
+    const fallbackImage = createFrameImage(frame.image);
+    fallbackImage.onload = () => paint(fallbackImage);
+  }, []);
+
+  const reportClientMetric = useCallback((
+    name: string,
+    value: number,
+    details: MetricDetails = {},
+    minIntervalMs = 500,
+  ) => {
+    const now = performance.now();
+    const lastSentAt = lastMetricSentAtRef.current[name] ?? 0;
+    if (minIntervalMs > 0 && now - lastSentAt < minIntervalMs) {
+      return;
+    }
+
+    lastMetricSentAtRef.current[name] = now;
+    const payload = {
+      type: "metrics.client",
+      session_id: activeStreamSessionRef.current,
+      index: activeStreamIndexRef.current,
+      name,
+      value,
+      details,
+    };
+    console.info("[lumatalk:metric]", payload);
+
+    const socket = socketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  const startFramePlayback = useCallback(() => {
+    if (frameAnimationRef.current) {
+      return;
+    }
+
+    const activateNextStream = () => {
+      if (activeStreamKeyRef.current) {
+        return true;
+      }
+
+      while (lipSyncPlaybackQueueRef.current.length > 0) {
+        const nextKey = lipSyncPlaybackQueueRef.current[0];
+        const buffer = lipSyncBuffersRef.current[nextKey];
+
+        if (!buffer) {
+          lipSyncPlaybackQueueRef.current.shift();
+          continue;
         }
 
-        frameTimerRef.current = window.setTimeout(tick, 8);
+        if (!buffer.audioBlob) {
+          return false;
+        }
+
+        activeStreamKeyRef.current = nextKey;
+        activeStreamSessionRef.current = buffer.sessionId;
+        activeStreamIndexRef.current = buffer.index;
+        streamFpsRef.current = buffer.fps;
+        streamPrebufferMsRef.current = buffer.prebufferMs;
+        streamStartReceivedAtRef.current = buffer.startReceivedAt;
+        frameStreamDoneRef.current = buffer.done;
+        frameQueueRef.current = [...buffer.frames].sort(
+          (left, right) => left.timestampMs - right.timestampMs,
+        );
+        pendingStreamAudioRef.current = buffer.audioBlob;
+        firstFrameDrawnRef.current = false;
+        lastFrameIndexRef.current = -1;
+        renderedFrameCountRef.current = 0;
+        droppedFrameCountRef.current = 0;
+        lastMetricSentAtRef.current = {};
+        if (buffer.emotion) {
+          setCurrentEmotion(buffer.emotion);
+        }
+        return true;
+      }
+
+      return false;
+    };
+
+    const finishActiveStream = () => {
+      const finishedKey = activeStreamKeyRef.current;
+      if (finishedKey) {
+        delete lipSyncBuffersRef.current[finishedKey];
+        if (lipSyncPlaybackQueueRef.current[0] === finishedKey) {
+          lipSyncPlaybackQueueRef.current.shift();
+        } else {
+          lipSyncPlaybackQueueRef.current = lipSyncPlaybackQueueRef.current.filter(
+            (key) => key !== finishedKey,
+          );
+        }
+      }
+
+      activeStreamKeyRef.current = "";
+      activeStreamSessionRef.current = "";
+      activeStreamIndexRef.current = 0;
+      pendingStreamAudioRef.current = null;
+      frameQueueRef.current = [];
+      frameStreamDoneRef.current = false;
+      streamStartedAtRef.current = null;
+      firstFrameDrawnRef.current = false;
+      lastFrameIndexRef.current = -1;
+      renderedFrameCountRef.current = 0;
+      droppedFrameCountRef.current = 0;
+    };
+
+    const startSyncedAudio = () => {
+      if (!activateNextStream()) {
         return;
       }
 
-      if (pendingStreamAudioRef.current) {
-        queueAudio(pendingStreamAudioRef.current);
-        pendingStreamAudioRef.current = null;
+      const audioBlob = pendingStreamAudioRef.current;
+      if (!audioBlob || currentAudioRef.current) {
+        return;
       }
 
-      drawFrame(nextFrame);
+      const latestTimestamp = frameQueueRef.current.at(-1)?.timestampMs ?? 0;
+      const safeStartupBufferMs = Math.max(
+        streamPrebufferMsRef.current,
+        minLipSyncStartupBufferMs,
+      );
+      const expectedDurationMs =
+        bufferDurationMs(frameQueueRef.current, streamFpsRef.current);
+      const shouldWaitForCompleteChunk =
+        frameStreamDoneRef.current ||
+        (expectedDurationMs > 0 && expectedDurationMs <= safeStartupBufferMs + 900);
+
+      if (!frameStreamDoneRef.current && shouldWaitForCompleteChunk) {
+        return;
+      }
+
+      if (!frameStreamDoneRef.current && latestTimestamp < safeStartupBufferMs) {
+        return;
+      }
+      const firstFrame = frameQueueRef.current[0];
+      if (
+        firstFrame?.imageElement &&
+        (!firstFrame.imageElement.complete || firstFrame.imageElement.naturalWidth === 0)
+      ) {
+        return;
+      }
+
+      const url = URL.createObjectURL(audioBlob);
+      const audio = new Audio(url);
+      audio.preload = "auto";
+      pendingStreamAudioRef.current = null;
+      if (streamFallbackTimerRef.current) {
+        window.clearTimeout(streamFallbackTimerRef.current);
+        streamFallbackTimerRef.current = null;
+      }
+      currentAudioRef.current = audio;
+      isAudioPlayingRef.current = true;
+      firstFrameDrawnRef.current = false;
+      renderedFrameCountRef.current = 0;
+      droppedFrameCountRef.current = 0;
       setIsSpeaking(true);
       setIsFrameStreaming(true);
-      frameTimerRef.current = window.setTimeout(
-        tick,
-        Math.max(8, Math.round(1000 / streamFpsRef.current)),
-      );
+
+      audio.onended = () => {
+        URL.revokeObjectURL(url);
+        currentAudioRef.current = null;
+        isAudioPlayingRef.current = false;
+        frameAnimationRef.current = null;
+        if (streamStartedAtRef.current) {
+          const elapsedSeconds = Math.max(
+            0.001,
+            (performance.now() - streamStartedAtRef.current) / 1000,
+          );
+          reportClientMetric(
+            "actual_fps",
+            Math.round((renderedFrameCountRef.current / elapsedSeconds) * 100) / 100,
+            {
+              rendered_frames: renderedFrameCountRef.current,
+              elapsed_ms: Math.round(elapsedSeconds * 1000),
+            },
+            0,
+          );
+          reportClientMetric("dropped_frames", droppedFrameCountRef.current, {}, 0);
+        }
+        streamStartedAtRef.current = null;
+        finishActiveStream();
+        if (lipSyncPlaybackQueueRef.current.length > 0) {
+          startSyncedAudio();
+          if (currentAudioRef.current) {
+            frameAnimationRef.current = window.requestAnimationFrame(tick);
+            return;
+          }
+          frameAnimationRef.current = window.requestAnimationFrame(tick);
+          return;
+        }
+        setIsSpeaking(false);
+      };
+      audio.onerror = () => {
+        URL.revokeObjectURL(url);
+        currentAudioRef.current = null;
+        isAudioPlayingRef.current = false;
+        frameAnimationRef.current = null;
+        reportClientMetric("dropped_frames", droppedFrameCountRef.current, {
+          reason: "audio_error",
+        }, 0);
+        streamStartedAtRef.current = null;
+        finishActiveStream();
+        if (lipSyncPlaybackQueueRef.current.length > 0) {
+          startSyncedAudio();
+          if (currentAudioRef.current) {
+            frameAnimationRef.current = window.requestAnimationFrame(tick);
+            return;
+          }
+          frameAnimationRef.current = window.requestAnimationFrame(tick);
+          return;
+        }
+        setIsSpeaking(false);
+      };
+
+      void audio
+        .play()
+        .then(() => {
+          streamStartedAtRef.current = performance.now();
+        })
+        .catch(() => {
+          URL.revokeObjectURL(url);
+          currentAudioRef.current = null;
+          isAudioPlayingRef.current = false;
+          frameAnimationRef.current = null;
+          finishActiveStream();
+          setIsSpeaking(false);
+        });
     };
 
-    tick();
-  }, [drawFrame, queueAudio]);
+    const tick = () => {
+      activateNextStream();
+      startSyncedAudio();
+
+      const audio = currentAudioRef.current;
+      if (!audio) {
+        if (!activeStreamKeyRef.current && lipSyncPlaybackQueueRef.current.length === 0) {
+          frameAnimationRef.current = null;
+          return;
+        }
+
+        frameAnimationRef.current = window.requestAnimationFrame(tick);
+        return;
+      }
+
+      const audioMs = audio.currentTime * 1000;
+      const frames = frameQueueRef.current;
+      let selected: StreamFrame | undefined;
+      let selectedPosition = -1;
+      for (let position = 0; position < frames.length; position += 1) {
+        const frame = frames[position];
+        if (frame.timestampMs <= audioMs + 20) {
+          selected = frame;
+          selectedPosition = position;
+        } else {
+          break;
+        }
+      }
+
+      if (selected && selected.index !== lastFrameIndexRef.current) {
+        drawFrame(selected);
+        if (selectedPosition > 0) {
+          frameQueueRef.current = frames.slice(selectedPosition);
+        }
+        if (lastFrameIndexRef.current >= 0 && selected.index > lastFrameIndexRef.current + 1) {
+          droppedFrameCountRef.current += selected.index - lastFrameIndexRef.current - 1;
+        }
+        lastFrameIndexRef.current = selected.index;
+        renderedFrameCountRef.current += 1;
+
+        if (!firstFrameDrawnRef.current) {
+          firstFrameDrawnRef.current = true;
+          reportClientMetric(
+            "first_frame_latency_ms",
+            Math.round(performance.now() - (streamStartReceivedAtRef.current ?? performance.now())),
+            { prebuffer_ms: streamPrebufferMsRef.current },
+            0,
+          );
+        }
+
+        reportClientMetric("audio_video_drift_ms", Math.round(audioMs - selected.timestampMs), {
+          frame_index: selected.index,
+        });
+        reportClientMetric("dropped_frames", droppedFrameCountRef.current, {
+          last_frame_index: selected.index,
+        });
+      }
+
+      setIsSpeaking(true);
+      setIsFrameStreaming(true);
+      frameAnimationRef.current = window.requestAnimationFrame(tick);
+    };
+
+    frameAnimationRef.current = window.requestAnimationFrame(tick);
+  }, [drawFrame, reportClientMetric]);
+
+  const ensureAssistantTurn = useCallback((sessionId: string) => {
+    setMessages((current) => {
+      const activeId = assistantBySessionRef.current[sessionId];
+      if (activeId && current.some((message) => message.id === activeId)) {
+        return current;
+      }
+
+      const next = createMessage("assistant", "");
+      assistantBySessionRef.current[sessionId] = next.id;
+      return [...current, { ...next, streaming: true }];
+    });
+  }, []);
 
   const updateAssistantMessage = useCallback((sessionId: string, delta: string) => {
     setMessages((current) => {
       const activeId = assistantBySessionRef.current[sessionId];
 
-      if (!activeId) {
+      if (!activeId || !current.some((message) => message.id === activeId)) {
         const next = createMessage("assistant", delta);
         assistantBySessionRef.current[sessionId] = next.id;
         return [...current, { ...next, streaming: true }];
@@ -308,19 +694,46 @@ export default function HomePage() {
     });
   }, []);
 
+  const ensureAssistantSentence = useCallback((sessionId: string, text: string) => {
+    setMessages((current) => {
+      const activeId = assistantBySessionRef.current[sessionId];
+      if (activeId) {
+        const active = current.find((message) => message.id === activeId);
+        if (active?.text.trim().includes(text.trim())) {
+          return current;
+        }
+
+        return current.map((message) =>
+          message.id === activeId
+            ? {
+                ...message,
+                text: mergeAssistantSentence(message.text, text),
+                streaming: true,
+              }
+            : message,
+        );
+      }
+
+      const next = createMessage("assistant", text);
+      assistantBySessionRef.current[sessionId] = next.id;
+      return [...current, { ...next, streaming: true }];
+    });
+  }, []);
+
   const finishAssistantMessage = useCallback((sessionId: string, finalText?: string) => {
     setMessages((current) => {
       const activeId = assistantBySessionRef.current[sessionId];
+      const fallbackText = finalText?.trim();
 
-      if (!activeId && finalText) {
-        return [...current, createMessage("assistant", finalText)];
+      if (!activeId || !current.some((message) => message.id === activeId)) {
+        return fallbackText ? [...current, createMessage("assistant", fallbackText)] : current;
       }
 
       return current.map((message) =>
         message.id === activeId
           ? {
               ...message,
-              text: message.text || finalText || message.text,
+              text: fallbackText || message.text,
               streaming: false,
             }
           : message,
@@ -346,9 +759,36 @@ export default function HomePage() {
       return;
     }
 
+    if (event.type === "turn.started" && event.session_id) {
+      ensureAssistantTurn(event.session_id);
+      return;
+    }
+
     if (event.type === "assistant.delta" && event.text && event.session_id) {
-      setIsSpeaking(true);
       updateAssistantMessage(event.session_id, event.text);
+      return;
+    }
+
+    if (event.type === "assistant.sentence" && event.text && event.session_id) {
+      ensureAssistantSentence(event.session_id, event.text);
+      if (event.emotion) {
+        setCurrentEmotion(event.emotion);
+      }
+      return;
+    }
+
+    if (event.type === "emotion.detected" && event.emotion) {
+      setCurrentEmotion(event.emotion);
+      return;
+    }
+
+    if (event.type === "metrics.server" && event.name && typeof event.value === "number") {
+      console.info("[lumatalk:server-metric]", {
+        name: event.name,
+        value: event.value,
+        session_id: event.session_id,
+        index: event.index,
+      });
       return;
     }
 
@@ -368,11 +808,43 @@ export default function HomePage() {
     }
 
     if (event.type === "audio.chunk" && event.session_id && event.audio) {
-      setIsSpeaking(true);
       const key = `${event.session_id}:${event.index ?? 0}`;
       const chunks = ttsChunksRef.current[key] ?? [];
       chunks.push(base64ToBuffer(event.audio));
       ttsChunksRef.current[key] = chunks;
+      return;
+    }
+
+    if (event.type === "audio.fallback" && event.audio) {
+      const fallbackKey = `${event.session_id ?? ""}:${event.index ?? 0}`;
+      activeStreamSessionRef.current = event.session_id ?? "";
+      activeStreamIndexRef.current = event.index ?? 0;
+      fallbackAudioRef.current = new Blob([base64ToBuffer(event.audio)], {
+        type: "audio/mpeg",
+      });
+      if (event.emotion) {
+        setCurrentEmotion(event.emotion);
+      }
+      if (streamFallbackTimerRef.current) {
+        window.clearTimeout(streamFallbackTimerRef.current);
+      }
+      streamFallbackTimerRef.current = window.setTimeout(() => {
+        const noAvatarStreamStarted = !pendingStreamAudioRef.current && frameQueueRef.current.length === 0;
+        if (!currentAudioRef.current && fallbackAudioRef.current && noAvatarStreamStarted) {
+          const fallbackBlob = fallbackAudioRef.current;
+          fallbackAudioRef.current = null;
+          pendingStreamAudioRef.current = null;
+          frameStreamDoneRef.current = true;
+          audioFallbackActiveRef.current = true;
+          audioFallbackKeyRef.current = fallbackKey;
+          queueAudio(fallbackBlob);
+          setFrameStreamingReady(false);
+          setAvatarMessage("Playing audio while lip-sync catches up.");
+          reportClientMetric("lipsync_audio_fallback_ms", event.delay_ms ?? 900, {
+            reason: "avatar_stream_not_ready",
+          }, 0);
+        }
+      }, event.delay_ms ?? 900);
       return;
     }
 
@@ -394,31 +866,150 @@ export default function HomePage() {
     }
 
     if (event.type === "avatar.stream.start" && event.audio) {
-      stopAudioPlayback();
+      const streamKey = `${event.session_id ?? ""}:${event.index ?? 0}`;
+      if (audioFallbackActiveRef.current && audioFallbackKeyRef.current === streamKey) {
+        return;
+      }
+      if (streamFallbackTimerRef.current) {
+        window.clearTimeout(streamFallbackTimerRef.current);
+        streamFallbackTimerRef.current = null;
+      }
+      audioFallbackActiveRef.current = false;
+      audioFallbackKeyRef.current = "";
+      fallbackAudioRef.current = null;
       stopVideoPlayback();
-      stopFramePlayback();
-      pendingStreamAudioRef.current = new Blob([base64ToBuffer(event.audio)], {
-        type: "audio/mpeg",
-      });
-      streamFpsRef.current = event.fps ?? 25;
-      frameStreamDoneRef.current = false;
+      const existingBuffer = lipSyncBuffersRef.current[streamKey];
+      lipSyncBuffersRef.current[streamKey] = {
+        key: streamKey,
+        sessionId: event.session_id ?? "",
+        index: event.index ?? 0,
+        audioBlob: new Blob([base64ToBuffer(event.audio)], {
+          type: "audio/mpeg",
+        }),
+        frames: existingBuffer?.frames ?? [],
+        done: existingBuffer?.done ?? false,
+        fps: event.fps ?? 25,
+        frameCount: event.frame_count ?? existingBuffer?.frameCount ?? 0,
+        prebufferMs: event.prebuffer_ms ?? 180,
+        emotion: event.emotion,
+        startReceivedAt: performance.now(),
+        error: existingBuffer?.error,
+      };
+      if (!lipSyncPlaybackQueueRef.current.includes(streamKey)) {
+        lipSyncPlaybackQueueRef.current = [...lipSyncPlaybackQueueRef.current, streamKey];
+      }
+      if (event.emotion) {
+        setCurrentEmotion(event.emotion);
+      }
+      streamFallbackTimerRef.current = window.setTimeout(() => {
+        const buffer = lipSyncBuffersRef.current[streamKey];
+        const isCurrentOrNext =
+          activeStreamKeyRef.current === streamKey ||
+          (!activeStreamKeyRef.current && lipSyncPlaybackQueueRef.current[0] === streamKey);
+        if (!currentAudioRef.current && buffer?.audioBlob && isCurrentOrNext) {
+          setAvatarMessage("Preparing first lip-sync frames.");
+          reportClientMetric("lipsync_waiting_for_first_frame_ms", 3000, {
+            reason: "no_frame_before_timeout",
+          }, 0);
+        }
+      }, 3000);
       setFrameStreamingReady(true);
       setIsAvatarLoading(false);
+      startFramePlayback();
       return;
     }
 
     if (event.type === "avatar.frame" && event.image) {
-      frameQueueRef.current.push(`data:image/jpeg;base64,${event.image}`);
+      const frameKey = `${event.session_id ?? ""}:${event.index ?? 0}`;
+      if (audioFallbackActiveRef.current && audioFallbackKeyRef.current === frameKey) {
+        return;
+      }
+      if (activeStreamKeyRef.current === frameKey && streamFallbackTimerRef.current) {
+        window.clearTimeout(streamFallbackTimerRef.current);
+        streamFallbackTimerRef.current = null;
+      }
+      if (event.emotion) {
+        setCurrentEmotion(event.emotion);
+      }
+      const image = `data:image/jpeg;base64,${event.image}`;
+      const imageElement = createFrameImage(image);
+      void imageElement.decode?.().catch(() => undefined);
+      const buffer =
+        lipSyncBuffersRef.current[frameKey] ??
+        {
+          key: frameKey,
+          sessionId: event.session_id ?? "",
+          index: event.index ?? 0,
+          frames: [],
+          done: false,
+          fps: streamFpsRef.current,
+          frameCount: 0,
+          prebufferMs: streamPrebufferMsRef.current,
+          emotion: event.emotion,
+          startReceivedAt: performance.now(),
+        };
+      const frame = {
+        image,
+        imageElement,
+        timestampMs:
+          event.timestamp_ms ??
+          Math.round(((event.frame_index ?? buffer.frames.length) * 1000) / buffer.fps),
+        index: event.frame_index ?? buffer.frames.length,
+      };
+      const nextBuffer = {
+        ...buffer,
+        done:
+          buffer.done ||
+          (buffer.frameCount > 0 && buffer.frames.length + 1 >= buffer.frameCount),
+        frames: [...buffer.frames, frame].sort(
+          (left, right) => left.timestampMs - right.timestampMs,
+        ),
+      };
+      lipSyncBuffersRef.current[frameKey] = nextBuffer;
+      if (activeStreamKeyRef.current === frameKey) {
+        frameStreamDoneRef.current = nextBuffer.done;
+        frameQueueRef.current = [...frameQueueRef.current, frame].sort(
+          (left, right) => left.timestampMs - right.timestampMs,
+        );
+        reportClientMetric("frame_queue_depth", frameQueueRef.current.length, {
+          newest_timestamp_ms: frameQueueRef.current.at(-1)?.timestampMs ?? 0,
+        });
+      }
       setIsFrameStreaming(true);
       startFramePlayback();
       return;
     }
 
     if (event.type === "avatar.stream.done") {
-      frameStreamDoneRef.current = true;
+      const streamKey = `${event.session_id ?? ""}:${event.index ?? 0}`;
+      const buffer = lipSyncBuffersRef.current[streamKey];
+      if (buffer) {
+        lipSyncBuffersRef.current[streamKey] = {
+          ...buffer,
+          done: true,
+          error: event.error,
+        };
+      }
+      if (activeStreamKeyRef.current === streamKey) {
+        frameStreamDoneRef.current = true;
+        reportClientMetric("frame_queue_depth", frameQueueRef.current.length, {
+          stream_done: true,
+        }, 0);
+      }
       if (event.error) {
         setAvatarMessage(event.error);
+        const audioBlob = buffer?.audioBlob;
+        if (audioBlob && activeStreamKeyRef.current === streamKey && !currentAudioRef.current) {
+          pendingStreamAudioRef.current = null;
+          delete lipSyncBuffersRef.current[streamKey];
+          lipSyncPlaybackQueueRef.current = lipSyncPlaybackQueueRef.current.filter(
+            (key) => key !== streamKey,
+          );
+          activeStreamKeyRef.current = "";
+          queueAudio(audioBlob);
+        }
       }
+      startFramePlayback();
       return;
     }
 
@@ -429,6 +1020,9 @@ export default function HomePage() {
 
     if (event.type === "turn.done" && event.session_id) {
       setIsAvatarLoading(false);
+      if (event.emotion) {
+        setCurrentEmotion(event.emotion);
+      }
       finishAssistantMessage(event.session_id, event.text);
       return;
     }
@@ -452,9 +1046,12 @@ export default function HomePage() {
       ]);
     }
   }, [
+    ensureAssistantTurn,
     finishAssistantMessage,
+    ensureAssistantSentence,
     queueAudio,
     queueAvatarVideo,
+    reportClientMetric,
     startFramePlayback,
     stopAudioPlayback,
     stopFramePlayback,
@@ -555,57 +1152,140 @@ export default function HomePage() {
   };
 
   const connected = connectionState === "connected";
+  const chatMessages = messages.filter((message) => message.role !== "system");
+  const latestAssistantText =
+    [...messages].reverse().find((message) => message.role === "assistant")?.text ?? "";
+  const assistantStreaming = messages.some(
+    (message) => message.role === "assistant" && message.streaming,
+  );
 
   return (
-    <main className="min-h-screen bg-neutral-950 text-neutral-100">
-      <div className="grid min-h-screen grid-cols-1 lg:grid-cols-[420px_1fr]">
-        <section className="flex min-h-screen flex-col border-r border-neutral-800 bg-neutral-900">
-          <header className="border-b border-neutral-800 px-5 py-4">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <h1 className="text-xl font-semibold">LumaTalk</h1>
-                <p className="mt-1 text-sm text-neutral-400">{wsUrl || "Resolving realtime channel..."}</p>
+    <main className="min-h-screen overflow-hidden bg-[radial-gradient(circle_at_top_left,rgba(34,211,238,0.14),transparent_30%),radial-gradient(circle_at_bottom_right,rgba(168,85,247,0.10),transparent_28%),#050506] text-neutral-100">
+      <div className="grid h-screen grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+        <section className="flex min-h-0 flex-col border-r border-white/10 bg-neutral-950/55 backdrop-blur-xl">
+          <header className="sticky top-0 z-10 border-b border-white/10 bg-neutral-950/75 px-6 py-5 backdrop-blur-xl">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="flex h-10 w-10 items-center justify-center rounded-md border border-cyan-400/30 bg-cyan-400/10 text-sm font-semibold text-cyan-200">
+                  LT
+                </div>
+                <div className="min-w-0">
+                  <h1 className="text-xl font-semibold tracking-tight">LumaTalk</h1>
+                  <p className="mt-1 truncate text-sm text-neutral-400">
+                    {wsUrl || "Resolving realtime channel..."}
+                  </p>
+                </div>
               </div>
-              <span
-                className={`h-3 w-3 rounded-full ${
-                  connected ? "bg-emerald-400" : "bg-red-400"
-                }`}
-                title={connectionState}
-              />
+              <div className="flex shrink-0 items-center gap-2 rounded-md border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-neutral-300 shadow-lg shadow-black/20">
+                <span
+                  className={`h-2.5 w-2.5 rounded-full ${
+                    connected ? "bg-emerald-400 shadow-[0_0_16px_rgba(52,211,153,0.9)]" : "bg-red-400"
+                  }`}
+                  title={connectionState}
+                />
+                <span className="capitalize">{connectionState}</span>
+              </div>
+            </div>
+            <div className="mt-4 grid grid-cols-3 gap-2 text-xs text-neutral-400">
+              <div className="rounded-md border border-white/10 bg-white/[0.035] px-3 py-2">
+                <div className="text-neutral-500">AI</div>
+                <div className="mt-1 font-medium text-neutral-200">
+                  {openAiReady ? "Ready" : "Missing key"}
+                </div>
+              </div>
+              <div className="rounded-md border border-white/10 bg-white/[0.035] px-3 py-2">
+                <div className="text-neutral-500">Avatar</div>
+                <div className="mt-1 font-medium text-neutral-200">
+                  {musetalkReady ? "MuseTalk" : "Fallback"}
+                </div>
+              </div>
+              <div className="rounded-md border border-white/10 bg-white/[0.035] px-3 py-2">
+                <div className="text-neutral-500">Mode</div>
+                <div className="mt-1 font-medium text-neutral-200">
+                  {isRecording ? "Recording" : assistantStreaming ? "Streaming" : "Chat"}
+                </div>
+              </div>
             </div>
           </header>
 
-          <div className="flex-1 space-y-3 overflow-y-auto px-4 py-5">
-            {messages.map((message) => (
-              <div
-                key={message.id}
-                className={`rounded-md px-3 py-2 text-sm leading-6 ${
-                  message.role === "user"
-                    ? "ml-8 bg-cyan-600 text-white"
-                    : message.role === "assistant"
-                      ? "mr-8 bg-neutral-800"
-                      : "bg-neutral-950 text-neutral-400"
-                }`}
-              >
-                {message.text}
-                {message.streaming ? <span className="ml-1 opacity-70">...</span> : null}
+          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-6">
+            {chatMessages.length === 0 ? (
+              <div className="flex h-full items-center justify-center">
+                <div className="max-w-md rounded-md border border-white/10 bg-white/[0.04] p-6 text-center shadow-2xl shadow-black/30 backdrop-blur">
+                  <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-md border border-cyan-400/30 bg-cyan-400/10 text-sm font-semibold text-cyan-200">
+                    LT
+                  </div>
+                  <h2 className="mt-4 text-lg font-semibold">Start a realtime avatar chat</h2>
+                  <p className="mt-2 text-sm leading-6 text-neutral-400">
+                    Ask a question or use the mic. Answers stream here while the avatar speaks on the right.
+                  </p>
+                  <div className="mt-5 grid grid-cols-2 gap-2 text-left text-xs text-neutral-400">
+                    <div className="rounded border border-white/10 bg-neutral-950/60 px-3 py-2">Enter to send</div>
+                    <div className="rounded border border-white/10 bg-neutral-950/60 px-3 py-2">Mic for voice</div>
+                  </div>
+                </div>
               </div>
-            ))}
+            ) : (
+              <div className="space-y-5">
+                {chatMessages.map((message) => (
+                  <div
+                    key={message.id}
+                    className={`flex ${message.role === "user" ? "justify-end" : "justify-start"}`}
+                  >
+                    <div
+                      className={`max-w-[82%] rounded-md border px-4 py-3 text-sm leading-6 shadow-xl transition-colors ${
+                        message.role === "user"
+                          ? "border-cyan-400/30 bg-cyan-500/90 text-white shadow-cyan-950/25"
+                          : "border-white/10 bg-white/[0.055] text-neutral-100 shadow-black/25 backdrop-blur"
+                      }`}
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-4 text-[11px] font-semibold uppercase tracking-wide opacity-70">
+                        <span>{message.role === "user" ? "You" : "LumaTalk"}</span>
+                        {message.streaming ? (
+                          <span className="inline-flex items-center gap-1">
+                            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-300" />
+                            Streaming
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="whitespace-pre-wrap break-words">
+                        {message.text}
+                        {message.streaming ? <span className="ml-1 animate-pulse opacity-70">...</span> : null}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+                {assistantStreaming ? (
+                  <div className="flex justify-start">
+                    <div className="flex items-center gap-2 rounded-md border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-neutral-400">
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-cyan-300" />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-cyan-300 [animation-delay:120ms]" />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-cyan-300 [animation-delay:240ms]" />
+                    </div>
+                  </div>
+                ) : null}
+                <div ref={messagesEndRef} />
+              </div>
+            )}
+            {chatMessages.length === 0 ? <div ref={messagesEndRef} /> : null}
           </div>
 
-          <form onSubmit={sendMessage} className="border-t border-neutral-800 p-4">
-            <div className="mb-3 flex items-center justify-between text-xs text-neutral-400">
-              <span>{connectionState}</span>
+          <form onSubmit={sendMessage} className="border-t border-white/10 bg-neutral-950/70 px-6 py-5 backdrop-blur-xl">
+            <div className="mb-3 flex items-center justify-between gap-3 text-xs text-neutral-400">
+              <span className="truncate">Realtime session</span>
               <span>{openAiReady ? "OpenAI ready" : "OpenAI key missing"}</span>
             </div>
-            <div className="flex gap-2">
+            <div className="flex gap-3 rounded-md border border-white/10 bg-white/[0.04] p-2 shadow-2xl shadow-black/30">
               <button
                 type="button"
                 onClick={toggleRecording}
                 disabled={!connected}
-                className={`h-11 w-11 shrink-0 rounded-md text-sm font-semibold ${
-                  isRecording ? "bg-red-500" : "bg-neutral-800"
-                } disabled:cursor-not-allowed disabled:opacity-50`}
+                className={`h-11 w-12 shrink-0 rounded-md border text-xs font-semibold transition-colors hover:border-cyan-300/50 disabled:cursor-not-allowed disabled:opacity-50 ${
+                  isRecording
+                    ? "border-red-400 bg-red-500 text-white"
+                    : "border-white/10 bg-neutral-900 text-neutral-100 hover:bg-neutral-800"
+                }`}
+                aria-label={isRecording ? "Stop recording" : "Start recording"}
                 title="Mic"
               >
                 MIC
@@ -614,13 +1294,14 @@ export default function HomePage() {
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
                 disabled={!connected}
-                className="min-w-0 flex-1 rounded-md border border-neutral-700 bg-neutral-950 px-3 text-sm outline-none focus:border-cyan-400 disabled:opacity-50"
-                placeholder="Message"
+                className="min-w-0 flex-1 rounded-md border border-transparent bg-transparent px-2 text-sm outline-none placeholder:text-neutral-500 focus:border-cyan-400/40 disabled:opacity-50"
+                placeholder="Ask LumaTalk anything..."
+                aria-label="Message"
               />
               <button
                 type="submit"
                 disabled={!connected || !input.trim()}
-                className="h-11 rounded-md bg-cyan-500 px-4 text-sm font-semibold text-neutral-950 disabled:cursor-not-allowed disabled:opacity-50"
+                className="h-11 rounded-md bg-cyan-400 px-5 text-sm font-semibold text-neutral-950 shadow-lg shadow-cyan-950/30 transition-colors hover:bg-cyan-300 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Send
               </button>
@@ -628,78 +1309,118 @@ export default function HomePage() {
           </form>
         </section>
 
-        <section className="flex min-h-screen flex-col bg-neutral-950 px-8 py-8">
-          <div className="mb-4 flex items-center justify-between border-b border-neutral-800 pb-4">
+        <section className="flex min-h-0 flex-col bg-neutral-950/25 px-6 py-6 lg:px-8 lg:py-8">
+          <div className="mb-5 flex items-center justify-between border-b border-white/10 pb-5">
             <div>
-              <h2 className="text-lg font-semibold">Avatar</h2>
+              <h2 className="text-lg font-semibold tracking-tight">Avatar Studio</h2>
               <p className="mt-1 text-sm text-neutral-400">{avatarStatus}</p>
             </div>
             <div className="flex items-center gap-3 text-sm text-neutral-400">
-              <span>{isAvatarLoading ? "Loading" : "Ready"}</span>
+              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-xs capitalize">
+                {currentEmotion}
+              </span>
+              <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-xs">
+                {isAvatarLoading ? "Loading" : "Ready"}
+              </span>
               <span
                 className={`h-3 w-3 rounded-full ${
-                  isSpeaking ? "bg-cyan-300" : connected ? "bg-emerald-400" : "bg-red-400"
+                  isSpeaking ? "bg-cyan-300 shadow-[0_0_18px_rgba(103,232,249,0.9)]" : connected ? "bg-emerald-400" : "bg-red-400"
                 }`}
               />
             </div>
           </div>
 
-          <div className="flex flex-1 items-center justify-center">
-            <div className="relative aspect-[3/4] w-full max-w-[560px] overflow-hidden rounded-md border border-neutral-800 bg-neutral-900">
-              <img
-                src={avatarImage}
-                alt="LumaTalk avatar"
-                className={`h-full w-full object-cover transition-transform duration-100 ${
-                  isSpeaking && !frameStreamingReady ? "scale-[1.006]" : ""
-                } ${avatarVideo || isFrameStreaming ? "opacity-0" : "opacity-100"}`}
-              />
-              <canvas
-                ref={canvasRef}
-                className={`absolute inset-0 h-full w-full object-cover ${
-                  isFrameStreaming ? "opacity-100" : "opacity-0"
+          <div className="flex min-h-0 flex-1 items-center justify-center">
+            <div className="relative w-full max-w-[680px] rounded-md border border-white/10 bg-white/[0.045] p-4 shadow-2xl shadow-black/40 backdrop-blur-xl">
+              <div
+                className={`avatar-stage relative aspect-[3/4] w-full overflow-hidden rounded-md border border-white/10 bg-neutral-900 shadow-2xl shadow-black/30 ${
+                  isSpeaking ? "is-speaking" : "is-idle"
                 }`}
-              />
-              {avatarVideo ? (
-                <video
-                  ref={currentVideoRef}
-                  src={avatarVideo}
-                  className="absolute inset-0 h-full w-full object-cover"
-                  autoPlay
-                  playsInline
-                  onPlay={() => {
-                    setIsSpeaking(true);
-                    setFrameStreamingReady(true);
-                  }}
-                  onEnded={() => {
-                    playNextVideoRef.current();
-                  }}
-                  onError={() => {
-                    playNextVideoRef.current();
-                  }}
+              >
+                <NextImage
+                  src={avatarImage}
+                  alt="LumaTalk avatar"
+                  fill
+                  sizes="(min-width: 1024px) 50vw, 100vw"
+                  unoptimized
+                  className={`avatar-media h-full w-full object-cover transition-opacity duration-300 ${
+                    avatarVideo || isFrameStreaming ? "opacity-0" : "opacity-100"
+                  }`}
                 />
-              ) : null}
-              <div className="absolute bottom-0 left-0 right-0 border-t border-neutral-800 bg-neutral-950/80 px-4 py-3 backdrop-blur">
-                <div className="flex items-center justify-between gap-3 text-sm">
-                  <span>{isSpeaking ? "Speaking" : connected ? "Listening" : "Offline"}</span>
-                  <span>
-                    {frameStreamingReady
-                      ? "Lip-sync streaming"
-                      : musetalkReady
-                        ? "MuseTalk ready"
-                        : openAiReady
-                          ? "Audio-reactive fallback"
-                          : "AI key missing"}
-                  </span>
+                <canvas
+                  ref={canvasRef}
+                  className={`avatar-media lip-sync-media absolute inset-0 h-full w-full object-cover transition-opacity duration-200 ${
+                    isFrameStreaming ? "opacity-100" : "opacity-0"
+                  }`}
+                />
+                {avatarVideo ? (
+                  <video
+                    ref={currentVideoRef}
+                    src={avatarVideo}
+                    className="avatar-media lip-sync-media absolute inset-0 h-full w-full object-cover"
+                    autoPlay
+                    playsInline
+                    onPlay={() => {
+                      setIsSpeaking(true);
+                      setFrameStreamingReady(true);
+                    }}
+                    onEnded={() => {
+                      playNextVideoRef.current();
+                    }}
+                    onError={() => {
+                      playNextVideoRef.current();
+                    }}
+                  />
+                ) : null}
+                <div className="avatar-breath" />
+                <div className="avatar-blink" />
+                {latestAssistantText ? (
+                  <div className="absolute left-5 right-5 bottom-20 rounded-md border border-white/10 bg-neutral-950/80 px-4 py-3 text-center text-sm leading-6 text-neutral-100 shadow-xl shadow-black/30 backdrop-blur">
+                    {latestAssistantText.split("\n").at(-1)}
+                  </div>
+                ) : null}
+                <div className="absolute bottom-0 left-0 right-0 border-t border-white/10 bg-neutral-950/80 px-4 py-3 backdrop-blur">
+                  <div className="flex items-center justify-between gap-3 text-sm">
+                    <span className="inline-flex items-center gap-2">
+                      <span className={`h-2 w-2 rounded-full ${isSpeaking ? "bg-cyan-300" : "bg-neutral-500"}`} />
+                      {isSpeaking ? "Speaking" : connected ? "Listening" : "Offline"}
+                    </span>
+                    <span>
+                      {frameStreamingReady
+                        ? "Lip-sync streaming"
+                        : musetalkReady
+                          ? "MuseTalk ready"
+                          : openAiReady
+                            ? "Audio fallback"
+                            : "AI key missing"}
+                    </span>
+                  </div>
+                  {avatarMessage ? (
+                    <p className="mt-2 line-clamp-2 text-xs text-neutral-400">{avatarMessage}</p>
+                  ) : null}
                 </div>
-                {avatarMessage ? (
-                  <p className="mt-2 line-clamp-2 text-xs text-neutral-400">{avatarMessage}</p>
+                {isAvatarLoading ? (
+                  <div className="absolute inset-0 flex items-center justify-center bg-neutral-950/50 text-sm backdrop-blur">
+                    <div className="rounded-md border border-white/10 bg-neutral-950/80 px-4 py-3 text-neutral-200">
+                      Preparing avatar
+                    </div>
+                  </div>
                 ) : null}
               </div>
-              {isAvatarLoading ? (
-                <div className="absolute inset-0 flex items-center justify-center bg-neutral-950/40 text-sm">
-                  Preparing avatar
+              <div className="mt-4 grid grid-cols-3 gap-2 text-xs text-neutral-400">
+                <div className="rounded-md border border-white/10 bg-neutral-950/60 px-3 py-2">
+                  <div className="text-neutral-500">Connection</div>
+                  <div className="mt-1 text-neutral-200 capitalize">{connectionState}</div>
                 </div>
-              ) : null}
+                <div className="rounded-md border border-white/10 bg-neutral-950/60 px-3 py-2">
+                  <div className="text-neutral-500">Emotion</div>
+                  <div className="mt-1 text-neutral-200 capitalize">{currentEmotion}</div>
+                </div>
+                <div className="rounded-md border border-white/10 bg-neutral-950/60 px-3 py-2">
+                  <div className="text-neutral-500">Audio</div>
+                  <div className="mt-1 text-neutral-200">{isSpeaking ? "Live" : "Idle"}</div>
+                </div>
+              </div>
             </div>
           </div>
         </section>

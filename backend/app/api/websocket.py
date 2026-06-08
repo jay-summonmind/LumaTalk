@@ -51,6 +51,15 @@ async def websocket_endpoint(websocket: WebSocket):
                             data.get("text", ""),
                         )
                     )
+                elif data.get("type") == "metrics.client":
+                    logger.info(
+                        "Client metric | session_id=%s | index=%s | name=%s | value=%s | details=%s",
+                        data.get("session_id", ""),
+                        data.get("index", ""),
+                        data.get("name", ""),
+                        data.get("value", ""),
+                        data.get("details", {}),
+                    )
                 else:
                     await websocket.send_json(
                         {

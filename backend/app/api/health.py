@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter
 
 from app.schemas.health import HealthResponse
+from app.services.avatar_service import AvatarService
 
 router = APIRouter(
     prefix="/api/health",
@@ -25,4 +26,5 @@ async def health_check() -> HealthResponse:
         timestamp=datetime.now(
             timezone.utc
         ).isoformat(),
+        avatar=AvatarService.runtime_status(),
     )

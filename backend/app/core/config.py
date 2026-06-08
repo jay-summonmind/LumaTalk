@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     AVATAR_PUBLIC_URL: str = "/assets/avatar/avatar.png"
     AVATAR_OUTPUT_DIR: str = "app/assets/generated"
     AVATAR_OUTPUT_PUBLIC_URL: str = "/assets/generated"
+    AVATAR_STREAM_PREBUFFER_MS: int = 300
+    MUSETALK_FPS: int = 25
+    MUSETALK_BATCH_SIZE: int = 4
+    MUSETALK_AUDIO_PADDING_LEFT: int = 2
+    MUSETALK_AUDIO_PADDING_RIGHT: int = 2
     MUSETALK_ROOT: str = str(PROJECT_ROOT / "avatar_engines" / "MuseTalk")
     LIVEPORTRAIT_ROOT: str = str(PROJECT_ROOT / "avatar_engines" / "LivePortrait")
     AVATAR_PYTHON: str = str(PROJECT_ROOT / "avatar_engines" / ".venv_musetalk" / "bin" / "python")

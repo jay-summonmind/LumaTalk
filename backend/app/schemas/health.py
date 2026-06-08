@@ -23,3 +23,8 @@ class HealthResponse(BaseModel):
         ...,
         description="UTC timestamp",
     )
+
+    avatar: dict | None = Field(
+        default=None,
+        description="Avatar engine readiness and fallback state",
+    )
