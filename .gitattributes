@@ -1,0 +1,30 @@
+* text=auto
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.sh text eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.mp3 binary
+*.mp4 binary
+*.wav binary
+*.webm binary
+*.mov binary
+*.avi binary
+*.mkv binary
+*.flac binary
+*.aac binary
+
+*.ckpt binary
+*.pth binary
+*.pt binary
+*.onnx binary
+*.safetensors binary
+*.pkl binary
+*.bin binary
+*.engine binary

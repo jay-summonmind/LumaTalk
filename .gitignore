@@ -1,0 +1,130 @@
+# Local environment files
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+backend/.venv/
+backend/venv/
+backend/env/
+backend/MyEnv/
+avatar_engines/.venv*/
+avatar_engines/*/.venv/
+avatar_engines/*/venv/
+avatar_engines/*/*_env/
+
+# Python packaging outputs
+build/
+dist/
+*.egg-info/
+pip-wheel-metadata/
+
+# Node and Next.js
+node_modules/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/build/
+frontend/coverage/
+frontend/.vercel/
+*.tsbuildinfo
+next-env.d.ts
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-debug.log*
+
+# Generated runtime assets
+app/assets/generated/
+backend/app/assets/generated/
+backend/app/assets/generated_worker_test/
+avatar_engines/MuseTalk/results/
+avatar_engines/MuseTalk/models/
+avatar_engines/MuseTalk/dataset/
+avatar_engines/MuseTalk/debug/
+avatar_engines/MuseTalk/exp_out/
+avatar_engines/MuseTalk/.gradio
+avatar_engines/LivePortrait/animations/
+avatar_engines/LivePortrait/tmp/
+avatar_engines/LivePortrait/gradio_temp/
+
+# Model weights and large ML artifacts
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.safetensors
+*.pkl
+*.bin
+*.engine
+pretrained_weights/
+avatar_engines/**/pretrained_weights/
+avatar_engines/**/checkpoints/
+avatar_engines/**/weights/
+
+# Media generated during local runs
+*.mp3
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.wav
+*.webm
+*.flac
+*.aac
+!avatar_engines/MuseTalk/data/audio/*.wav
+!frontend/public/avatar/avatar.png
+
+# Logs and process files
+*.log
+logs/
+*.pid
+*.seed
+
+# Local tools, editors, and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local binary tool downloads
+ffmpeg*
+ffprobe*
+ffplay*
+avatar_engines/**/ffmpeg*
+avatar_engines/**/ffprobe*
+avatar_engines/**/ffplay*
+
+# Accidental pip/output artifacts
+=*
+
+# Never commit virtual environments
+avatar_engines/.venv_musetalk/
+avatar_engines/.venv_liveportrait/
+
+# Never commit downloaded ML models
+avatar_engines/MuseTalk/models/
+avatar_engines/**/models/

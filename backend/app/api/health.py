@@ -1,0 +1,28 @@
+from datetime import datetime, timezone
+
+from fastapi import APIRouter
+
+from app.schemas.health import HealthResponse
+
+router = APIRouter(
+    prefix="/api/health",
+    tags=["Health"],
+)
+
+
+@router.get(
+    "",
+    response_model=HealthResponse,
+    summary="Health Check",
+    description="Returns backend health status.",
+)
+async def health_check() -> HealthResponse:
+    return HealthResponse(
+        success=True,
+        status="online",
+        service="LumaTalk Backend",
+        version="1.0.0",
+        timestamp=datetime.now(
+            timezone.utc
+        ).isoformat(),
+    )
