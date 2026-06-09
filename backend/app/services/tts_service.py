@@ -1,3 +1,6 @@
+import shutil
+import subprocess
+import time
 from typing import Any, AsyncIterator
 
 from app.core.config import settings
@@ -7,20 +10,89 @@ from app.core.openai_client import get_openai_client
 class TTSService:
     """Text-to-speech service backed by OpenAI speech models."""
 
-    EMOTION_VOICE_MAP = {
-        "neutral": "alloy",
-        "happy": "nova",
-        "excited": "shimmer",
-        "sad": "sage",
-        "concerned": "verse",
-    }
     EMOTION_INSTRUCTIONS = {
-        "neutral": "Speak naturally, clearly, and conversationally.",
-        "happy": "Speak warmly with a light, friendly smile in the tone.",
-        "excited": "Speak with energetic but controlled enthusiasm.",
-        "sad": "Speak gently and calmly with a compassionate tone.",
-        "concerned": "Speak clearly and reassuringly with focused care.",
+        "neutral": (
+            "Use a consistent natural female voice. Speak clearly and conversationally "
+            "with smooth pacing, short human pauses only at punctuation, and no long gaps."
+        ),
+        "happy": (
+            "Use a consistent natural female voice. Speak warmly with a light smile, "
+            "smooth pacing, short human pauses only at punctuation, and no long gaps."
+        ),
+        "excited": (
+            "Use a consistent natural female voice. Speak with controlled enthusiasm, "
+            "smooth pacing, short human pauses only at punctuation, and no long gaps."
+        ),
+        "sad": (
+            "Use a consistent natural female voice. Speak gently and calmly with smooth "
+            "pacing, short human pauses only at punctuation, and no long gaps."
+        ),
+        "concerned": (
+            "Use a consistent natural female voice. Speak clearly and reassuringly with "
+            "smooth pacing, short human pauses only at punctuation, and no long gaps."
+        ),
     }
+
+    @staticmethod
+    def trim_silence(audio_data: bytes) -> tuple[bytes, dict[str, Any]]:
+        """Remove leading/trailing TTS silence without touching speech internals."""
+        started = time.perf_counter()
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg or not audio_data:
+            return audio_data, {
+                "success": False,
+                "elapsed_ms": 0,
+                "reason": "ffmpeg_missing_or_empty_audio",
+            }
+
+        try:
+            result = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    "pipe:0",
+                    "-af",
+                    (
+                        "silenceremove="
+                        "start_periods=1:start_duration=0.025:start_threshold=-46dB:"
+                        "stop_periods=1:stop_duration=0.055:stop_threshold=-46dB"
+                    ),
+                    "-codec:a",
+                    "libmp3lame",
+                    "-q:a",
+                    "2",
+                    "-f",
+                    "mp3",
+                    "pipe:1",
+                ],
+                input=audio_data,
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return audio_data, {
+                "success": False,
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                "reason": str(error),
+            }
+
+        if result.returncode != 0 or not result.stdout:
+            return audio_data, {
+                "success": False,
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                "reason": result.stderr.decode("utf-8", "ignore")[:180],
+            }
+
+        return result.stdout, {
+            "success": True,
+            "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            "input_bytes": len(audio_data),
+            "output_bytes": len(result.stdout),
+        }
 
     @staticmethod
     async def synthesize(
@@ -48,8 +120,7 @@ class TTSService:
     ) -> AsyncIterator[bytes]:
         """Yield audio bytes as they arrive from OpenAI."""
         client = get_openai_client()
-        selected_voice = settings.OPENAI_TTS_VOICE if voice == "default" else voice
-        selected_voice = TTSService.EMOTION_VOICE_MAP.get(selected_voice, selected_voice)
+        selected_voice = settings.OPENAI_TTS_VOICE
         request = {
             "model": settings.OPENAI_TTS_MODEL,
             "voice": selected_voice,

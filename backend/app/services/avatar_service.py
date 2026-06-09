@@ -305,7 +305,9 @@ class AvatarService:
         work_dir.mkdir(parents=True, exist_ok=True)
 
         audio_path = work_dir / "speech.mp3"
-        audio_path.write_bytes(audio_data)
+        audio_path.write_bytes(
+            AvatarService._audio_with_minimum_lipsync_duration(audio_data)
+        )
 
         await asyncio.to_thread(AvatarService._worker_lock.acquire)
         try:
@@ -355,6 +357,89 @@ class AvatarService:
             AvatarService._worker_lock.release()
 
     @staticmethod
+    def _audio_with_minimum_lipsync_duration(audio_data: bytes) -> bytes:
+        """Pad very short speech for MuseTalk while keeping client playback untouched."""
+        minimum_ms = max(0, settings.AVATAR_MIN_LIPSYNC_AUDIO_MS)
+        if minimum_ms <= 0:
+            return audio_data
+
+        duration_ms = AvatarService._audio_duration_ms(audio_data)
+        if duration_ms is None or duration_ms >= minimum_ms:
+            return audio_data
+
+        output_root = resolve_backend_path(settings.AVATAR_OUTPUT_DIR).resolve()
+        temp_dir = output_root / "_audio_padding"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        token = f"{int(time.time() * 1000)}_{os.getpid()}_{threading.get_ident()}"
+        input_path = temp_dir / f"{token}.mp3"
+        output_path = temp_dir / f"{token}_padded.mp3"
+        input_path.write_bytes(audio_data)
+
+        try:
+            result = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(input_path),
+                    "-af",
+                    f"apad=whole_dur={minimum_ms / 1000:.3f}",
+                    "-t",
+                    f"{minimum_ms / 1000:.3f}",
+                    str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if result.returncode != 0 or not output_path.exists():
+                return audio_data
+
+            return output_path.read_bytes()
+        finally:
+            input_path.unlink(missing_ok=True)
+            output_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _audio_duration_ms(audio_data: bytes) -> int | None:
+        output_root = resolve_backend_path(settings.AVATAR_OUTPUT_DIR).resolve()
+        temp_dir = output_root / "_audio_probe"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        token = f"{int(time.time() * 1000)}_{os.getpid()}_{threading.get_ident()}"
+        audio_path = temp_dir / f"{token}.mp3"
+        audio_path.write_bytes(audio_data)
+
+        try:
+            result = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(audio_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if result.returncode != 0:
+                return None
+
+            return int(float(result.stdout.strip()) * 1000)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        finally:
+            audio_path.unlink(missing_ok=True)
+
+    @staticmethod
     def _ensure_worker() -> subprocess.Popen:
         process = AvatarService._worker_process
         if process and process.poll() is None:
@@ -368,6 +453,9 @@ class AvatarService:
         env = os.environ.copy()
         env["PYTHONPATH"] = "."
         env["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        env.setdefault("TORCH_CUDNN_V8_API_ENABLED", "1")
+        env.setdefault("CUDA_MODULE_LOADING", "LAZY")
         command = [
             settings.AVATAR_PYTHON,
             "lumatalk_worker.py",
@@ -377,6 +465,8 @@ class AvatarService:
             str(runtime_dir),
             "--batch-size",
             str(settings.MUSETALK_BATCH_SIZE),
+            "--bbox-shift",
+            str(settings.MUSETALK_BBOX_SHIFT),
             "--fps",
             str(settings.MUSETALK_FPS),
             "--audio-padding-left",
@@ -418,23 +508,41 @@ class AvatarService:
             return
 
         AvatarService._stale_workers_cleaned = True
-        avatar_image = str(resolve_backend_path(settings.AVATAR_IMAGE_PATH).resolve())
         result = subprocess.run(
-            ["pgrep", "-f", f"lumatalk_worker.py --avatar-image {avatar_image}"],
+            ["ps", "-eo", "pid=,args="],
             capture_output=True,
             text=True,
             check=False,
         )
         current_pid = os.getpid()
-        for raw_pid in result.stdout.split():
+        avatar_image = str(resolve_backend_path(settings.AVATAR_IMAGE_PATH).resolve())
+        stale_pids: list[int] = []
+        for line in result.stdout.splitlines():
+            if "lumatalk_worker.py" not in line or avatar_image not in line:
+                continue
+            raw_pid = line.strip().split(maxsplit=1)[0]
             try:
                 pid = int(raw_pid)
             except ValueError:
                 continue
             if pid == current_pid:
                 continue
+            stale_pids.append(pid)
+
+        for pid in stale_pids:
             try:
-                os.kill(pid, signal.SIGTERM)
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                continue
+
+        if stale_pids:
+            time.sleep(1.5)
+
+        for pid in stale_pids:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
             except ProcessLookupError:
                 continue
             except PermissionError:

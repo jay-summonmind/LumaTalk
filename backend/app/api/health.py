@@ -18,6 +18,11 @@ router = APIRouter(
     description="Returns backend health status.",
 )
 async def health_check() -> HealthResponse:
+    try:
+        gpu = AvatarService.verify_gpu_runtime()
+    except Exception as error:
+        gpu = {"success": False, "error": str(error)}
+
     return HealthResponse(
         success=True,
         status="online",
@@ -27,4 +32,5 @@ async def health_check() -> HealthResponse:
             timezone.utc
         ).isoformat(),
         avatar=AvatarService.runtime_status(),
+        gpu=gpu,
     )

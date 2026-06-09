@@ -28,3 +28,8 @@ class HealthResponse(BaseModel):
         default=None,
         description="Avatar engine readiness and fallback state",
     )
+
+    gpu: dict | None = Field(
+        default=None,
+        description="CUDA/GPU runtime probe for avatar engines",
+    )

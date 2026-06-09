@@ -18,12 +18,64 @@ async def websocket_endpoint(websocket: WebSocket):
     """
 
     await websocket.accept()
-    await RealtimePipeline.send_ready(websocket)
+    send_lock = asyncio.Lock()
+
+    async def _safe_send_json(payload: dict) -> bool:
+        try:
+            async with send_lock:
+                await websocket.send_json(payload)
+            return True
+        except Exception:
+            return False
+
+    await RealtimePipeline.send_ready(websocket, send_lock)
 
     logger.info("WebSocket connected")
     current_turn: asyncio.Task | None = None
+    keepalive_task: asyncio.Task | None = None
+    conversation_history: list[dict[str, str]] = []
+    history_lock = asyncio.Lock()
+
+    def _sanitize_client_history(value: object) -> list[dict[str, str]]:
+        if not isinstance(value, list):
+            return []
+
+        history: list[dict[str, str]] = []
+        for item in value[-16:]:
+            if not isinstance(item, dict):
+                continue
+            role = item.get("role")
+            content = item.get("content")
+            if role not in {"user", "assistant"} or not isinstance(content, str):
+                continue
+            content = content.strip()
+            if content:
+                history.append({"role": role, "content": content[:2000]})
+        return history
+
+    async def _keepalive():
+        try:
+            while True:
+                await asyncio.sleep(20)
+                # Lightweight application-level ping to keep proxies from idling.
+                if not await _safe_send_json({"type": "ping"}):
+                    break
+        except asyncio.CancelledError:
+            return
+
+    async def _cancel_current_turn() -> None:
+        if current_turn and not current_turn.done():
+            current_turn.cancel()
+            await asyncio.gather(current_turn, return_exceptions=True)
+
+    async def _cancel_keepalive() -> None:
+        if keepalive_task and not keepalive_task.done():
+            keepalive_task.cancel()
+            await asyncio.gather(keepalive_task, return_exceptions=True)
 
     try:
+        # start keepalive to prevent idle timeouts in proxies/clients
+        keepalive_task = asyncio.create_task(_keepalive())
         while True:
             message = await websocket.receive()
 
@@ -38,17 +90,19 @@ async def websocket_endpoint(websocket: WebSocket):
                     data = {"type": "user.message", "text": payload}
 
                 if data.get("type") == "user.message":
-                    if current_turn and not current_turn.done():
-                        current_turn.cancel()
-                        try:
-                            await current_turn
-                        except asyncio.CancelledError:
-                            pass
+                    await _cancel_current_turn()
+                    client_history = _sanitize_client_history(data.get("history"))
+                    if client_history:
+                        async with history_lock:
+                            conversation_history[:] = client_history
 
                     current_turn = asyncio.create_task(
                         RealtimePipeline.handle_text_message(
                             websocket,
                             data.get("text", ""),
+                            send_lock,
+                            conversation_history,
+                            history_lock,
                         )
                     )
                 elif data.get("type") == "metrics.client":
@@ -61,7 +115,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         data.get("details", {}),
                     )
                 else:
-                    await websocket.send_json(
+                    await _safe_send_json(
                         {
                             "type": "error",
                             "message": f"Unsupported message type: {data.get('type')}",
@@ -69,30 +123,28 @@ async def websocket_endpoint(websocket: WebSocket):
                     )
 
             elif "bytes" in message and message["bytes"] is not None:
-                if current_turn and not current_turn.done():
-                    current_turn.cancel()
-                    try:
-                        await current_turn
-                    except asyncio.CancelledError:
-                        pass
+                await _cancel_current_turn()
 
                 current_turn = asyncio.create_task(
                     RealtimePipeline.handle_audio_message(
                         websocket,
                         message["bytes"],
+                        send_lock,
+                        conversation_history,
+                        history_lock,
                     )
                 )
 
-    except WebSocketDisconnect:
-        if current_turn and not current_turn.done():
-            current_turn.cancel()
-        logger.info("WebSocket disconnected")
+    except WebSocketDisconnect as disconnect:
+        await _cancel_current_turn()
+        await _cancel_keepalive()
+        logger.info("WebSocket disconnected | code=%s", getattr(disconnect, "code", "unknown"))
 
     except Exception as error:
         logger.error(f"WebSocket error: {error}")
 
         try:
-            await websocket.send_json(
+            await _safe_send_json(
                 {
                     "type": "error",
                     "message": str(error),
@@ -100,3 +152,6 @@ async def websocket_endpoint(websocket: WebSocket):
             )
         except Exception:
             pass
+        finally:
+            await _cancel_current_turn()
+            await _cancel_keepalive()

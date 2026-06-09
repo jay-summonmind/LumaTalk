@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     OPENAI_STT_MODEL: str = "gpt-4o-mini-transcribe"
     OPENAI_CHAT_MODEL: str = "gpt-4o-mini"
     OPENAI_TTS_MODEL: str = "gpt-4o-mini-tts"
-    OPENAI_TTS_VOICE: str = "alloy"
+    OPENAI_TTS_VOICE: str = "nova"
 
     # Deepgram
     DEEPGRAM_API_KEY: str = ""
@@ -46,9 +46,12 @@ class Settings(BaseSettings):
     AVATAR_PUBLIC_URL: str = "/assets/avatar/avatar.png"
     AVATAR_OUTPUT_DIR: str = "app/assets/generated"
     AVATAR_OUTPUT_PUBLIC_URL: str = "/assets/generated"
-    AVATAR_STREAM_PREBUFFER_MS: int = 300
+    AVATAR_STREAM_PREBUFFER_MS: int = 120
+    AVATAR_MIN_LIPSYNC_AUDIO_MS: int = 1200
+    AVATAR_LOW_LATENCY_AUDIO_DRIVEN: bool = True
     MUSETALK_FPS: int = 25
-    MUSETALK_BATCH_SIZE: int = 4
+    MUSETALK_BATCH_SIZE: int = 1
+    MUSETALK_BBOX_SHIFT: int = -7
     MUSETALK_AUDIO_PADDING_LEFT: int = 2
     MUSETALK_AUDIO_PADDING_RIGHT: int = 2
     MUSETALK_ROOT: str = str(PROJECT_ROOT / "avatar_engines" / "MuseTalk")

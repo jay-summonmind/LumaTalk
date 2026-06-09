@@ -35,7 +35,7 @@ def build_args(parsed):
         unet_model_path="./models/musetalkV15/unet.pth",
         whisper_dir="./models/whisper",
         inference_config="",
-        bbox_shift=0,
+        bbox_shift=parsed.bbox_shift,
         result_dir=parsed.result_dir,
         extra_margin=10,
         fps=parsed.fps,
@@ -84,12 +84,13 @@ def init_runtime(parsed):
         right_cheek_width=rt.args.right_cheek_width,
     )
 
-    avatar_root = Path(rt.args.result_dir) / rt.args.version / "avatars" / parsed.avatar_id
+    avatar_id = f"{parsed.avatar_id}_bbox_{parsed.bbox_shift}"
+    avatar_root = Path(rt.args.result_dir) / rt.args.version / "avatars" / avatar_id
     preparation = not avatar_root.exists()
     return rt.Avatar(
-        avatar_id=parsed.avatar_id,
+        avatar_id=avatar_id,
         video_path=parsed.avatar_image,
-        bbox_shift=0,
+        bbox_shift=parsed.bbox_shift,
         batch_size=rt.args.batch_size,
         preparation=preparation,
     )
@@ -226,6 +227,7 @@ def main():
     parser.add_argument("--result-dir", required=True)
     parser.add_argument("--avatar-id", default="lumatalk")
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--bbox-shift", type=int, default=-7)
     parser.add_argument("--fps", type=int, default=25)
     parser.add_argument("--audio-padding-left", type=int, default=2)
     parser.add_argument("--audio-padding-right", type=int, default=2)
